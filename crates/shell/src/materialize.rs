@@ -132,18 +132,28 @@ use gpui::{
     Length, MouseButton, ParentElement, Pixels, Refineable as _, SharedString,
     StatefulInteractiveElement, StyleRefinement, Styled, Window, div,
 };
+
+/// The mouse's side buttons, which a script names `back` and `forward`.
+const MOUSE_BACK: MouseButton = MouseButton::Navigate(gpui::NavigationDirection::Back);
+const MOUSE_FORWARD: MouseButton = MouseButton::Navigate(gpui::NavigationDirection::Forward);
 use gpui_base::{
     Button, Checkbox, CheckboxState, ElementExt as _, Link, ScrollbarAxis, Switch, TextView,
     TextViewStyle, Theme,
     animation::{ease_in_cubic, ease_in_out_cubic, ease_out_cubic},
     h_flex,
     input::{Input, InputBase},
-    motion::{Spring, Transition, spring, transition},
+    motion::{
+        Easing, IterationCount, Keyframe, Keyframes, PlaybackDirection, Spring, Timing, Transition,
+        animate_keyframes, spring, transition,
+    },
     v_flex,
 };
 
 mod components;
+mod repeat;
 mod text_view;
+
+pub(crate) use repeat::{build_view, forget_spins, show_spins_of, spin_layer, wake_now};
 
 use crate::{
     capability::is_openable_url,
@@ -334,6 +344,11 @@ impl StateStyles {
 
 #[derive(Default)]
 struct Behavior {
+    /// `frames(list, interval)`: the strings shown as the element's text, one
+    /// after another (see [`repeat`]).
+    frames: Option<(Duration, Vec<SharedString>)>,
+    /// `spin(duration)`: an svg turning once every `duration` (see [`repeat`]).
+    spin: Option<Duration>,
     disabled: bool,
     selectable: Option<bool>,
     text_scrollable: Option<bool>,
@@ -367,6 +382,8 @@ struct Behavior {
     on_token_click: Option<CallbackId>,
     on_token_hover: Option<CallbackId>,
     on_mouse_move: Option<CallbackId>,
+    /// Observes every pointer move in the window, see [`with_window_mouse`].
+    on_window_mouse_move: Option<CallbackId>,
     on_hover: Option<CallbackId>,
     /// Reports a key press that reached this element.
     ///
@@ -389,6 +406,8 @@ struct Behavior {
     on_mouse_down: SmallVec<[(MouseButton, CallbackId); 1]>,
     /// Releases on this element, listed the same way.
     on_mouse_up: SmallVec<[(MouseButton, CallbackId); 1]>,
+    /// Observes releases anywhere in the window, listed the same way.
+    on_window_mouse_up: SmallVec<[(MouseButton, CallbackId); 1]>,
     /// A press anywhere outside this element, delivered during the capture
     /// phase.
     ///
@@ -631,6 +650,8 @@ impl Behavior {
             || self.on_modifiers_changed.is_some()
             || !self.on_mouse_down.is_empty()
             || !self.on_mouse_up.is_empty()
+            || self.on_window_mouse_move.is_some()
+            || !self.on_window_mouse_up.is_empty()
             || self.on_mouse_down_out.is_some()
             || self.on_scroll_wheel.is_some()
             || self.on_pinch.is_some()
@@ -690,6 +711,16 @@ enum MotionPolicy {
         damping: f32,
         epsilon: f32,
     },
+    /// Swings between `from` and `to` forever, ignoring the element's own
+    /// value for the property: CSS `animation-iteration-count: infinite` with
+    /// `animation-direction: alternate`, or SwiftUI's
+    /// `repeatForever(autoreverses: true)`. `duration` is one leg.
+    Loop {
+        from: f32,
+        to: f32,
+        duration: Duration,
+        easing: String,
+    },
 }
 
 /// Materializes a snapshot's root and every descendant.
@@ -736,7 +767,7 @@ pub(crate) fn try_materialize(
     window: &mut Window,
     cx: &mut App,
 ) -> anyhow::Result<AnyElement> {
-    with_error_frame(|| materialize(runtime, snapshot, window, cx))
+    repeat::checking(|| with_error_frame(|| materialize(runtime, snapshot, window, cx)))
 }
 
 /// Materializes one described subtree from an arena that is not a snapshot's.
@@ -797,6 +828,27 @@ fn materialize_node(
     let (mut refinement, behavior, states, motions, slot_specs) = resolve_ops(arena, node);
     let motion_identity = motion_element_id(id, behavior.key.clone(), &component);
     apply_motion(motion_identity, &motions, &mut refinement, window, cx);
+    // For a spinner the ShellRoot paints above this view: the opacity it is
+    // drawn with, and whether something here may cover it.
+    let _fade = repeat::Fade::enter(
+        &refinement,
+        [
+            states.hover.as_deref(),
+            states.active.as_deref(),
+            states.focus.as_deref(),
+        ],
+    );
+    if matches!(
+        component,
+        Component::Popover(_)
+            | Component::HoverCard(_)
+            | Component::Popup(_)
+            | Component::Select(_)
+            | Component::Combobox(_)
+            | Component::DatePicker(..)
+    ) {
+        repeat::keep_inline();
+    }
     let inherited = refinement.text.color.unwrap_or(inherited);
 
     // `SmallVec` rather than `Vec`: this runs per node, per frame, and the
@@ -811,7 +863,14 @@ fn materialize_node(
     // Loops rather than iterator adapters: this is the recursion, and in an
     // unoptimized build every adapter between two levels is another frame.
     let mut children = Children::new();
-    if !takes_typed_children(&component) && !matches!(component, Component::Registered(_)) {
+    if let Some((interval, list)) = behavior
+        .frames
+        .as_ref()
+        .filter(|(_, list)| !list.is_empty())
+    {
+        let current = repeat::frame_index(list.len(), *interval, window, cx);
+        children.push(list[current].clone().into_any_element());
+    } else if !takes_typed_children(&component) && !matches!(component, Component::Registered(_)) {
         for child in node.children() {
             children.push(materialize_node(
                 runtime, snapshot, arena, *child, inherited, window, cx,
@@ -1437,9 +1496,26 @@ fn materialize_component(
             // accounts for this node's own `text_color`, so an explicit color
             // still wins and an icon in a dark button comes out light.
             warn_unhonoured_a11y(&behavior, "svg", &[]);
-            let mut image = gpui::svg().path(SharedString::from(path));
+            let path = SharedString::from(path);
+            if let Some(duration) = behavior.spin
+                && repeat::hosted()
+            {
+                return repeat::spin_slot(
+                    window.current_view(),
+                    path,
+                    inherited,
+                    duration,
+                    &refinement,
+                );
+            }
+            let mut image = gpui::svg().path(path);
             image.style().refine(&refinement);
             image.style().text.color = Some(inherited);
+            if let Some(duration) = behavior.spin {
+                image = image.with_transformation(gpui::Transformation::rotate(
+                    repeat::inline_turn(duration, window, cx),
+                ));
+            }
             image.into_any_element()
         }
         Component::Accordion(id) => {
@@ -1914,7 +1990,79 @@ where
             }
         });
     }
-    element
+    with_window_mouse(element, behavior, runtime)
+}
+
+/// `on_window_mouse_move` and `on_window_mouse_up`: pointer moves and releases
+/// anywhere in the window, so a drag keeps following the pointer after it
+/// leaves the element it started on and still ends where it is let go.
+///
+/// Built on GPUI's own window-level listener rather than an element's, which
+/// hears only what lands on its hitbox. `Window::on_mouse_event` has to be
+/// registered while painting, so a canvas child does it with the element's own
+/// box, the same child `on_prepaint` adds. The listener runs in the capture
+/// phase and never stops propagation: in the bubble phase, any element under
+/// the pointer that handles the release (a button, an input, a terminal)
+/// stops it before an outer listener is reached, and the drag would never end.
+/// Capture runs first and to the end unless a capture listener stops it. A
+/// `cx.stop_propagation()` in the script's handler is undone, because from the
+/// capture phase it would take the event from every element in the window.
+fn with_window_mouse<E>(element: E, behavior: &Behavior, runtime: &Rc<ShellRuntime>) -> E
+where
+    E: ParentElement,
+{
+    let moves = behavior.on_window_mouse_move;
+    if moves.is_none() && behavior.on_window_mouse_up.is_empty() {
+        return element;
+    }
+    let ups = behavior.on_window_mouse_up.clone();
+    let runtime = Rc::downgrade(runtime);
+    element.child(
+        gpui::canvas(
+            |_, _, _| {},
+            move |bounds, (), window, _| {
+                if let Some(callback) = moves {
+                    let runtime = runtime.clone();
+                    window.on_mouse_event(
+                        move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+                            if phase != gpui::DispatchPhase::Capture {
+                                return;
+                            }
+                            if let Some(runtime) = runtime.upgrade() {
+                                let local = event.position - bounds.origin;
+                                runtime.dispatch_mouse_move(
+                                    callback, event, local, bounds, window, cx,
+                                );
+                            }
+                            // An observer: a `cx.stop_propagation()` in the
+                            // script would cut off every element in the window.
+                            cx.propagate();
+                        },
+                    );
+                }
+                for (button, callback) in ups {
+                    let runtime = runtime.clone();
+                    window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
+                        if phase == gpui::DispatchPhase::Capture && event.button == button {
+                            dispatch_mouse_button(
+                                &runtime,
+                                callback,
+                                event,
+                                Some(bounds),
+                                window,
+                                cx,
+                            );
+                            cx.propagate();
+                        }
+                    });
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full(),
+    )
 }
 
 /// One dispatch for the three press-and-release builders.
@@ -2005,6 +2153,14 @@ fn warn_unhonoured_input(component: &Component, behavior: &Behavior) {
         ),
         ("on_mouse_down", !behavior.on_mouse_down.is_empty()),
         ("on_mouse_up", !behavior.on_mouse_up.is_empty()),
+        (
+            "on_window_mouse_move",
+            behavior.on_window_mouse_move.is_some(),
+        ),
+        (
+            "on_window_mouse_up",
+            !behavior.on_window_mouse_up.is_empty(),
+        ),
         ("on_mouse_down_out", behavior.on_mouse_down_out.is_some()),
         ("on_scroll_wheel", behavior.on_scroll_wheel.is_some()),
         ("on_pinch", behavior.on_pinch.is_some()),
@@ -2237,12 +2393,15 @@ fn flex_element(
         return match (scroll_x, scroll_y) {
             (true, true) => Scrollable::new(stateful, ScrollbarAxis::Both)
                 .id(identity)
+                .mode(behavior.scrollbar_mode)
                 .into_any_element(),
             (true, false) => Scrollable::new(stateful, ScrollbarAxis::Horizontal)
                 .id(identity)
+                .mode(behavior.scrollbar_mode)
                 .into_any_element(),
             (false, true) => Scrollable::new(stateful, ScrollbarAxis::Vertical)
                 .id(identity)
+                .mode(behavior.scrollbar_mode)
                 .into_any_element(),
             (false, false) => stateful.into_any_element(),
         };
@@ -2553,6 +2712,50 @@ pub(in crate::materialize) fn resolve_ops(
                     );
                 }
             }
+            SpecOp::Method("loop", args) => {
+                if let [
+                    Bridged::Str(property),
+                    Bridged::Number(from),
+                    Bridged::Number(to),
+                    Bridged::Number(duration),
+                    Bridged::Str(easing),
+                ] = args.as_slice()
+                    && let Some(property) = MotionProperty::parse(property)
+                {
+                    set_motion(
+                        &mut motions,
+                        Motion {
+                            property,
+                            policy: MotionPolicy::Loop {
+                                from: *from as f32,
+                                to: *to as f32,
+                                duration: checked_milliseconds(f64::from(*duration))
+                                    .unwrap_or(Duration::ZERO),
+                                easing: easing.clone(),
+                            },
+                        },
+                    );
+                }
+            }
+            SpecOp::Method("frames", args) => {
+                if let [Bridged::Number(interval), list @ ..] = args.as_slice()
+                    && let Some(interval) = checked_milliseconds(f64::from(*interval))
+                {
+                    let list: Vec<SharedString> = list
+                        .iter()
+                        .filter_map(|value| value.as_str().ok().map(SharedString::from))
+                        .collect();
+                    behavior.frames = (!list.is_empty())
+                        .then(|| (interval.max(repeat::MIN_FRAMES_INTERVAL), list));
+                }
+            }
+            SpecOp::Method("spin", args) => {
+                if let [Bridged::Number(duration)] = args.as_slice()
+                    && let Some(duration) = checked_milliseconds(f64::from(*duration))
+                {
+                    behavior.spin = Some(duration.max(repeat::MIN_SPIN_DURATION));
+                }
+            }
             SpecOp::Method("spring", args) => {
                 if let [
                     Bridged::Str(property),
@@ -2627,20 +2830,38 @@ pub(in crate::materialize) fn resolve_ops(
                 "on_click" => behavior.on_click = Some(*id),
                 "on_link_click" => behavior.on_link_click = Some(*id),
                 "on_mouse_move" => behavior.on_mouse_move = Some(*id),
+                "on_window_mouse_move" => behavior.on_window_mouse_move = Some(*id),
+                "on_window_mouse_up_left" => {
+                    behavior.on_window_mouse_up.push((MouseButton::Left, *id))
+                }
+                "on_window_mouse_up_right" => {
+                    behavior.on_window_mouse_up.push((MouseButton::Right, *id))
+                }
+                "on_window_mouse_up_middle" => {
+                    behavior.on_window_mouse_up.push((MouseButton::Middle, *id))
+                }
                 "on_hover" => behavior.on_hover = Some(*id),
                 "on_key_down" => behavior.on_key_down = Some(*id),
                 "on_key_up" => behavior.on_key_up = Some(*id),
                 "on_modifiers_changed" => behavior.on_modifiers_changed = Some(*id),
                 // The button is carried in the op name rather than beside it:
                 // `SpecOp::Callback` is a `&'static str` and a handle, and
-                // three fixed names cost nothing next to widening every op to
-                // carry an argument only these four use.
+                // a fixed name per button costs nothing next to widening every
+                // op to carry an argument only these use.
                 "on_mouse_down_left" => behavior.on_mouse_down.push((MouseButton::Left, *id)),
                 "on_mouse_down_right" => behavior.on_mouse_down.push((MouseButton::Right, *id)),
                 "on_mouse_down_middle" => behavior.on_mouse_down.push((MouseButton::Middle, *id)),
                 "on_mouse_up_left" => behavior.on_mouse_up.push((MouseButton::Left, *id)),
                 "on_mouse_up_right" => behavior.on_mouse_up.push((MouseButton::Right, *id)),
                 "on_mouse_up_middle" => behavior.on_mouse_up.push((MouseButton::Middle, *id)),
+                "on_mouse_down_back" => behavior.on_mouse_down.push((MOUSE_BACK, *id)),
+                "on_mouse_down_forward" => behavior.on_mouse_down.push((MOUSE_FORWARD, *id)),
+                "on_mouse_up_back" => behavior.on_mouse_up.push((MOUSE_BACK, *id)),
+                "on_mouse_up_forward" => behavior.on_mouse_up.push((MOUSE_FORWARD, *id)),
+                "on_window_mouse_up_back" => behavior.on_window_mouse_up.push((MOUSE_BACK, *id)),
+                "on_window_mouse_up_forward" => {
+                    behavior.on_window_mouse_up.push((MOUSE_FORWARD, *id))
+                }
                 "on_mouse_down_out" => behavior.on_mouse_down_out = Some(*id),
                 "on_scroll_wheel" => behavior.on_scroll_wheel = Some(*id),
                 "on_pinch" => behavior.on_pinch = Some(*id),
@@ -2699,6 +2920,35 @@ fn apply_motion(
 ) {
     for motion in motions {
         let channel = motion.property.channel();
+        if let MotionPolicy::Loop {
+            from,
+            to,
+            duration,
+            easing,
+        } = &motion.policy
+        {
+            let value = sample_loop(
+                (identity.clone(), channel),
+                *from,
+                *to,
+                *duration,
+                easing,
+                window,
+                cx,
+            );
+            match motion.property {
+                MotionProperty::Opacity => refinement.opacity = Some(value.clamp(0.0, 1.0)),
+                MotionProperty::Width => {
+                    refinement.size.width = Some(gpui::px(value.max(0.0)).into())
+                }
+                MotionProperty::Height => {
+                    refinement.size.height = Some(gpui::px(value.max(0.0)).into())
+                }
+                MotionProperty::Left => refinement.inset.left = Some(gpui::px(value).into()),
+                MotionProperty::Top => refinement.inset.top = Some(gpui::px(value).into()),
+            }
+            continue;
+        }
         match motion.property {
             MotionProperty::Opacity => {
                 if let Some(target) = refinement.opacity {
@@ -2774,6 +3024,37 @@ fn transition_policy(duration: Duration, delay: Duration, easing: &str) -> Trans
     }
 }
 
+/// Samples a looping motion. The playback is keyed on the element and
+/// property, so it keeps its phase across renders, and it asks for the next
+/// frame itself: the script is never re-entered to move it, and nothing runs
+/// while the element is not drawn.
+fn sample_loop(
+    id: (gpui::ElementId, &'static str),
+    from: f32,
+    to: f32,
+    duration: Duration,
+    easing: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> f32 {
+    let Ok(track) = Keyframes::try_new([Keyframe::new(0.0, from), Keyframe::new(1.0, to)]) else {
+        return to;
+    };
+    animate_keyframes(id, &track, loop_timing(duration, easing), window, cx).value
+}
+
+fn loop_timing(duration: Duration, easing: &str) -> Timing {
+    Timing::new(duration)
+        .iterations(IterationCount::Infinite)
+        .direction(PlaybackDirection::Alternate)
+        .ease(match easing {
+            "linear" => Easing::Linear,
+            "ease-in" => Easing::EaseIn,
+            "ease-out" => Easing::EaseOut,
+            _ => Easing::EaseInOut,
+        })
+}
+
 fn sample_f32(
     identity: gpui::ElementId,
     channel: &'static str,
@@ -2794,6 +3075,8 @@ fn sample_f32(
             window,
             cx,
         ),
+        // `apply_motion` samples a loop itself; it has no target to approach.
+        MotionPolicy::Loop { .. } => target,
         MotionPolicy::Spring {
             response,
             damping,
@@ -2830,6 +3113,8 @@ fn sample_pixels(
             window,
             cx,
         ),
+        // `apply_motion` samples a loop itself; it has no target to approach.
+        MotionPolicy::Loop { .. } => target,
         MotionPolicy::Spring {
             response,
             damping,
@@ -3309,6 +3594,8 @@ fn apply_behavior(behavior: &mut Behavior, name: &str, args: &[Bridged]) {
                         "left" => Some(MouseButton::Left),
                         "right" => Some(MouseButton::Right),
                         "middle" => Some(MouseButton::Middle),
+                        "back" => Some(MOUSE_BACK),
+                        "forward" => Some(MOUSE_FORWARD),
                         _ => None,
                     });
         }
@@ -3475,6 +3762,85 @@ mod motion_identity_tests {
         )]
         let handle = handle.clone();
         assert!(!handle.tab_stop);
+    }
+
+    struct LoopView {
+        motions: SmallVec<[Motion; 2]>,
+        samples: std::rc::Rc<RefCell<Vec<Option<f32>>>>,
+    }
+
+    impl gpui::Render for LoopView {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            // The element's own value is replaced, not approached.
+            let mut refinement = StyleRefinement::default();
+            refinement.opacity = Some(0.5);
+            apply_motion(
+                gpui::ElementId::Name("pulse".into()),
+                &self.motions,
+                &mut refinement,
+                window,
+                cx,
+            );
+            self.samples.borrow_mut().push(refinement.opacity);
+            gpui::Empty
+        }
+    }
+
+    /// A loop moves on the native clock alone, there and back, and keeps
+    /// asking for frames after its first leg: the script is never asked to
+    /// render again to move it.
+    #[gpui::test]
+    fn a_loop_swings_between_its_values_without_the_script(cx: &mut gpui::TestAppContext) {
+        let samples = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let mut motions = SmallVec::new();
+        set_motion(
+            &mut motions,
+            Motion {
+                property: MotionProperty::Opacity,
+                policy: MotionPolicy::Loop {
+                    from: 0.2,
+                    to: 1.0,
+                    duration: Duration::from_millis(100),
+                    easing: "linear".to_owned(),
+                },
+            },
+        );
+        let window = cx.open_window(gpui::size(gpui::px(100.), gpui::px(100.)), {
+            let samples = samples.clone();
+            move |_, _| LoopView { motions, samples }
+        });
+        cx.run_until_parked();
+        let last = |samples: &RefCell<Vec<Option<f32>>>| {
+            samples.borrow().last().copied().flatten().unwrap()
+        };
+        assert!((last(&samples) - 0.2).abs() < 1e-4, "starts at `from`");
+
+        let mut step = |ms: u64| {
+            cx.executor().advance_clock(Duration::from_millis(ms));
+            let frames = window
+                .update(cx, |_, window, cx| window.simulate_next_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+            assert_eq!(frames, 1, "a loop asks for the next frame by itself");
+            last(&samples)
+        };
+        assert!(
+            (step(50) - 0.6).abs() < 1e-4,
+            "halfway through the first leg"
+        );
+        assert!((step(40) - 0.92).abs() < 1e-4, "near `to`");
+        assert!(
+            (step(60) - 0.6).abs() < 1e-4,
+            "halfway back: it reverses at `to`"
+        );
+        assert!(
+            (step(1000) - 0.6).abs() < 1e-4,
+            "and keeps going on later legs"
+        );
     }
 
     /// One written list of anchors serves the parser, the check the prelude

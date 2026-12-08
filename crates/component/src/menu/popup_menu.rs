@@ -1615,7 +1615,7 @@ impl PopupMenu {
                                         ),
                                 )
                                 .with_priority(priority)
-                                .extend_beyond_window()
+                                .extend_beyond_window(cx)
                                 .into_any_element();
                                 submenu.prepaint_as_root(
                                     item.origin,
@@ -2031,7 +2031,7 @@ mod tests {
         }
 
         impl Render for MenuHost {
-            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 div().size_full().when(self.shown, |this| {
                     this.child(
                         deferred(
@@ -2039,7 +2039,7 @@ mod tests {
                                 .position(point(px(150.), px(20.)))
                                 .child(self.menu.clone()),
                         )
-                        .extend_beyond_window(),
+                        .extend_beyond_window(cx),
                     )
                 })
             }
@@ -2074,7 +2074,7 @@ mod tests {
                 },
             )
         });
-        let window = cx.executor().block_test(window).unwrap();
+        let window = cx.foreground_executor().block_test(window).unwrap();
         let menu = window.read_with(cx, |host, _| host.menu.clone()).unwrap();
         let cx = gpui::VisualTestContext::from_window(window.into(), cx).into_mut();
         #[cfg(feature = "gpui-fast")]

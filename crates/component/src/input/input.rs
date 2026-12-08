@@ -880,6 +880,10 @@ impl RenderOnce for Input {
             .id
             .unwrap_or_else(|| ("input", state.entity_id()).into());
         BaseInput::new(id)
+            // The editor owns text semantics. Delegating `semantic_owner` keeps
+            // this frame presentational while scoping addon controls, custom
+            // IDs and focus styling without registering the editor's
+            // FocusHandle a second time.
             .semantic_owner(state.entity_id())
             .focused(focused)
             .disabled(disabled)
@@ -918,10 +922,6 @@ impl RenderOnce for Input {
                     )
                 })
             })
-            // The editor owns text semantics. The frame still scopes addon
-            // controls, custom IDs and focus styling without registering the
-            // editor's FocusHandle a second time.
-            .role(RoleOverride::Presentational)
             .flex_row_dir(cx)
             .size_full()
             .line_height(LINE_HEIGHT)
@@ -1239,7 +1239,7 @@ mod tests {
                 }
             })
         });
-        let window = cx.executor().block_test(window).unwrap();
+        let window = cx.foreground_executor().block_test(window).unwrap();
         let editor = editor_slot.take();
         let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
         cx.update(|window, cx| {
@@ -1602,7 +1602,7 @@ mod tests {
                 }
             })
         });
-        let window = cx.executor().block_test(window).unwrap();
+        let window = cx.foreground_executor().block_test(window).unwrap();
         let editor = editor_slot.take();
         let input = input_slot.take();
         let other_focus = other_focus_slot.take();
@@ -1686,7 +1686,7 @@ mod tests {
                 }
             })
         });
-        let window = cx.executor().block_test(window).unwrap();
+        let window = cx.foreground_executor().block_test(window).unwrap();
         let input = input_slot.take();
         let other_focus = other_focus_slot.take();
         let probe_entity = probe_entity_slot.take();

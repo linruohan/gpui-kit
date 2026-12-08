@@ -741,7 +741,7 @@ where
                             cx,
                         ))
                         .with_priority(gpui_base::POPUP_PRIORITY)
-                        .extend_beyond_window(),
+                        .extend_beyond_window(cx),
                     )
                 }),
         )
@@ -1243,7 +1243,7 @@ mod tests {
                 },
             )
         });
-        let window = cx.executor().block_test(window).unwrap();
+        let window = cx.foreground_executor().block_test(window).unwrap();
         let combobox = combobox_slot.take();
         let state = combobox.unwrap();
         let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);

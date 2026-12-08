@@ -140,7 +140,7 @@ impl Element for Popover {
             content: None,
         })
         .with_priority(gpui_base::POPUP_PRIORITY)
-        .extend_beyond_window()
+        .extend_beyond_window(cx)
         .into_any_element();
         (layer.request_layout(window, cx), Some(layer))
     }
@@ -376,7 +376,7 @@ mod tests {
                 },
             )
         });
-        let window = cx.executor().block_test(window).unwrap();
+        let window = cx.foreground_executor().block_test(window).unwrap();
         let editor = editor_slot.take();
         let state = editor.unwrap();
         let mut cx = VisualTestContext::from_window(window.into(), cx);
