@@ -817,6 +817,7 @@ impl VirtualList {
         // Registered before the base paints: capture runs before the
         // children claim, and bubble runs after the base's own handler.
         window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, window, cx| {
+            crate::scroll_bounce::observe_scroll(event, phase, window, cx);
             if !id.should_handle_scroll(window) {
                 return;
             }
@@ -844,9 +845,9 @@ impl VirtualList {
                     && has_room
                     && !crate::scroll_bounce::owner_scrolls(key, cx)
                 {
-                    crate::scroll_bounce::claim_scroll(id, Some(key), cx);
+                    crate::scroll_bounce::claim_scroll(id, Some(key), false, event, window, cx);
                 }
-            } else if crate::scroll_bounce::owns_scroll(id, cx) {
+            } else if crate::scroll_bounce::take_scroll(id, event, cx).is_some() {
                 cx.stop_propagation();
             }
         });
@@ -1191,7 +1192,8 @@ mod tests {
 
     /// A 100px list 100px down a 300px page in a `ScrollBounce`, as
     /// `Scrollable` builds it; `own_bounce` wraps the list in a bounce of its
-    /// own, as `List` and `Command` do.
+    /// own, as `List` and `Command` do, and makes both bounce on every
+    /// platform (bounce is off by default on Linux and Windows).
     struct PageHarness {
         page: ScrollHandle,
         list: VirtualListScrollHandle,
@@ -1218,7 +1220,9 @@ mod tests {
             .w(px(if self.fills_page { 200. } else { 100. }))
             .h(px(if self.fills_page { 300. } else { 100. }));
             let list = if self.own_bounce {
-                crate::ScrollBounce::new("list-bounce", &self.list, list).into_any_element()
+                crate::ScrollBounce::new("list-bounce", &self.list, list)
+                    .enabled(true)
+                    .into_any_element()
             } else {
                 list.into_any_element()
             };
@@ -1237,6 +1241,7 @@ mod tests {
                     .child(list)
                     .child(div().h(px(600.)).w_full()),
             )
+            .enabled(self.own_bounce || crate::ScrollBounce::enabled_by_default())
         }
     }
 
