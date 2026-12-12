@@ -51,6 +51,7 @@ pub struct Settings {
     header_style: StyleRefinement,
     search_placeholder: Option<SharedString>,
     leading: Option<Rc<dyn Fn(&mut Window, &mut App) -> AnyElement + 'static>>,
+    searchable: bool,
     state: Option<Entity<SettingsState>>,
 }
 
@@ -70,6 +71,7 @@ impl Settings {
             header_style: StyleRefinement::default(),
             search_placeholder: None,
             leading: None,
+            searchable: true,
             state: None,
         }
     }
@@ -91,6 +93,17 @@ impl Settings {
         self.leading = Some(Rc::new(move |window, cx| {
             leading(window, cx).into_any_element()
         }));
+        self
+    }
+
+    /// Set whether the sidebar shows the search field, default is `true`.
+    ///
+    /// A settings view with a handful of pages may not need one. With `false`
+    /// the search field is left out; the header is still drawn when a
+    /// [`Settings::leading`] control needs it. A query set through
+    /// [`SettingsState`] still filters the pages.
+    pub fn searchable(mut self, searchable: bool) -> Self {
+        self.searchable = searchable;
         self
     }
 
@@ -292,7 +305,9 @@ impl Settings {
             .when_some(self.leading.clone(), |this, leading| {
                 this.child(leading(window, cx))
             })
-            .child(Input::new(&search_input).prefix(IconName::Search));
+            .when(self.searchable, |this| {
+                this.child(Input::new(&search_input).prefix(IconName::Search))
+            });
 
         let page_item = |page_ix: usize| {
             let page = &self.pages[page_ix];
@@ -361,7 +376,9 @@ impl Settings {
             .refine_style(&self.sidebar_style)
             .collapsible(false)
             .collapsed(false)
-            .header(header)
+            .when(self.searchable || self.leading.is_some(), |this| {
+                this.header(header)
+            })
             .children(
                 self.sidebar_sections(filter)
                     .into_iter()
