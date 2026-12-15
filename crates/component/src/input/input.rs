@@ -334,7 +334,7 @@ impl Input {
     ///
     /// `Textarea` and `Editor` render through this. Application code uses
     /// [`Input::new`], [`super::Textarea`], or [`super::Editor`].
-    pub(crate) fn from_state(state: impl Into<TextInputState>) -> Self {
+    pub(super) fn from_state(state: impl Into<TextInputState>) -> Self {
         Self::with_state(state.into())
     }
 
@@ -378,7 +378,7 @@ impl Input {
     /// Set the developer-assigned identifier exposed to accessibility clients.
     /// The state this input renders; a compound control reads focus and
     /// presentation from it.
-    pub(crate) fn state(&self) -> &TextInputState {
+    pub(super) fn state(&self) -> &TextInputState {
         &self.state
     }
 
@@ -651,7 +651,7 @@ impl Input {
     ) -> impl IntoElement {
         v_flex().size_full().children(search_panel).child(
             div().relative().flex_1().child(match input_state {
-                TextInputState::Editor(state) => BaseEditor::new(&state)
+                TextInputState::Editor { state, .. } => BaseEditor::new(&state)
                     .with_line_number_renderer(gutter_style)
                     .into_any_element(),
                 state => state.into_any_element(),
