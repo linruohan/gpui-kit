@@ -307,7 +307,11 @@ impl Settings {
                 this.child(leading(window, cx))
             })
             .when(self.searchable, |this| {
-                this.child(Input::new(&search_input).prefix(IconName::Search))
+                this.child(
+                    Input::new(&search_input)
+                        .prefix(IconName::Search)
+                        .cleanable(true),
+                )
             });
 
         let sections = self.sidebar_sections(filter);
