@@ -358,6 +358,7 @@ pub struct PopupMenu {
     pub(crate) trigger_focus_handle: Option<FocusHandle>,
     /// The menu's name for assistive technology.
     accessibility_label: Option<SharedString>,
+    accessibility_id: Option<SharedString>,
     selected_index: Option<usize>,
     min_width: Option<Pixels>,
     max_width: Option<Pixels>,
@@ -419,6 +420,7 @@ impl PopupMenu {
             previous_focus_handle: None,
             trigger_focus_handle: None,
             accessibility_label: None,
+            accessibility_id: None,
             parent_menu: None,
             menu_items: Vec::new(),
             selected_index: None,
@@ -518,6 +520,12 @@ impl PopupMenu {
     /// A submenu is named after its item unless this is set.
     pub fn accessibility_label(mut self, label: impl Into<SharedString>) -> Self {
         self.accessibility_label = Some(label.into());
+        self
+    }
+
+    /// Sets the author-provided identifier exposed to accessibility clients (AXIdentifier on macOS, AutomationId on Windows, AT-SPI id on Linux).
+    pub fn accessibility_id(mut self, id: impl Into<SharedString>) -> Self {
+        self.accessibility_id = Some(id.into());
         self
     }
 
@@ -1449,13 +1457,19 @@ impl PopupMenu {
             );
 
         match item {
+            // A 2px row drawing a 1px line along its bottom. Square, so the
+            // line does not depend on the menu radius: a border as tall as its
+            // row is drawn whole without rounded corners, and only its lower
+            // half with them. A scroll container shrinks rows that allow it.
             PopupMenuItem::Separator => this
                 .presentational()
-                .h_auto()
+                .h(px(2.))
+                .flex_shrink_0()
                 .p_0()
                 .my_0p5()
                 .mx_neg_1()
-                .border_b(px(2.))
+                .rounded_none()
+                .border_b_1()
                 .border_color(cx.theme().border)
                 .disabled(true),
             PopupMenuItem::Label(label) => {
@@ -1792,6 +1806,9 @@ impl Render for PopupMenu {
             .role(Role::Menu)
             .when_some(self.accessibility_label.clone(), |this, label| {
                 this.aria_label(label)
+            })
+            .when_some(self.accessibility_id.clone(), |this, id| {
+                this.accessibility_id(id)
             })
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
