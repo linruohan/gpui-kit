@@ -3153,7 +3153,7 @@ impl NodeContext {
     }
 
     fn image_source(&self, image: &ImageNode) -> ImageSource {
-// A decodable `data:` image is the bytes themselves. A host resolver
+        // A decodable `data:` image is the bytes themselves. A host resolver
         // maps paths and remote names; handing it the data URL makes GPUI
         // fetch that URL over HTTP and log a load failure.
         if let Some(decoded) = image
@@ -3492,8 +3492,7 @@ impl Paragraph {
                     object_style = object_style.highlight(mark_highlight(mark, node_cx, cx).style);
                     if let Some(link) = mark.link.as_ref().and_then(|link| node_cx.link(link, cx)) {
                         object_style.color = Some(link_color(&node_cx.render.style, &link));
-                        object_style.underline =
-                            Some(link_underline(&node_cx.render.style, &link));
+                        object_style.underline = Some(link_underline(&node_cx.render.style, &link));
                         object_link = Some(link);
                     }
                 }
