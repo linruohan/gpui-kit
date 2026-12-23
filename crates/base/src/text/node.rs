@@ -720,7 +720,7 @@ impl BlockNode {
                 text.push_str(&Self::children_text(children, kind));
             }
             BlockNode::Blockquote { children, .. } => {
-                let block_text = Self::children_text(children, kind);
+                let block_text = Self::quoted_children_text(children, kind);
 
                 if !block_text.is_empty() {
                     if matches!(kind, BlockTextKind::SelectedSource) {
@@ -732,7 +732,7 @@ impl BlockNode {
                 }
             }
             BlockNode::Surface { name, children, .. } => {
-                let block_text = Self::children_text(children, kind);
+                let block_text = Self::quoted_children_text(children, kind);
                 if matches!(kind, BlockTextKind::SelectedSource) {
                     // Quoted under its marker, as a blockquote's selection is
                     // quoted, so that it round-trips as the same surface.
@@ -820,6 +820,21 @@ impl BlockNode {
         }
 
         text
+    }
+
+    /// The text of the blocks inside a quote. Selected source keeps the blank
+    /// line between blocks, without which Markdown joins two paragraphs.
+    fn quoted_children_text(children: &[BlockNode], kind: BlockTextKind) -> String {
+        if !matches!(kind, BlockTextKind::SelectedSource) {
+            return Self::children_text(children, kind);
+        }
+        children
+            .iter()
+            .map(|child| child.text_by_kind(kind))
+            .map(|text| text.trim_end_matches('\n').to_string())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 
     /// Synchronously clear the selection stored in every inline state.
@@ -1224,6 +1239,30 @@ fn set_leaf_key(state: &mut Arc<Mutex<InlineState>>, key: u64) {
     *state = Arc::new(Mutex::new(fresh));
 }
 
+/// The length of the longest run of backticks in `code`.
+fn longest_backtick_run(code: &str) -> usize {
+    code.split(|c| c != '`').map(str::len).max().unwrap_or(0)
+}
+
+/// `code` between backticks: more of them than any run inside it, which would
+/// end the span early, and padded when it starts or ends with one.
+fn code_span(code: &str) -> String {
+    let delimiter = "`".repeat(longest_backtick_run(code) + 1);
+    let padding = if code.starts_with('`') || code.ends_with('`') {
+        " "
+    } else {
+        ""
+    };
+    format!("{delimiter}{padding}{code}{padding}{delimiter}")
+}
+
+/// `code` in a fenced block, with a fence longer than any run of backticks
+/// inside it.
+fn fenced_code(lang: &str, code: &str) -> String {
+    let fence = "`".repeat((longest_backtick_run(code) + 1).max(3));
+    format!("{fence}{lang}\n{code}\n{fence}")
+}
+
 /// Wrap `text` with the Markdown syntax implied by `mark`.
 ///
 /// This mirrors the per-mark formatting in [`Paragraph::to_markdown`] but
@@ -1237,7 +1276,7 @@ pub(crate) fn wrap_with_mark(text: &str, mark: &TextMark) -> String {
 
     let mut out = text.to_string();
     if mark.code {
-        out = format!("`{}`", out);
+        out = code_span(&out);
     }
     if mark.italic {
         out = format!("*{}*", out);
@@ -2867,7 +2906,7 @@ impl CodeBlock {
         // Trim trailing newlines so the closing fence sits on its own line
         // directly after the last code line (no blank line before it).
         let code = code.trim_end_matches('\n');
-        format!("```{}\n{}\n```", lang, code)
+        fenced_code(&lang, code)
     }
 
     pub(super) fn text(&self) -> String {
@@ -3163,9 +3202,15 @@ impl NodeContext {
         {
             return ImageSource::Image(decoded.clone());
         }
-        match &self.render.image_source {
-            Some(resolve) => resolve(&image.url),
-            None => image.source(),
+        let Some(resolve) = &self.render.image_source else {
+            return image.source();
+        };
+        match resolve(&image.url) {
+            // The document's own URL, returned as it came, is the default
+            // source: a `data:` URL is still decoded in place, which GPUI's
+            // resource loader cannot do.
+            ImageSource::Resource(gpui::Resource::Uri(uri)) if uri == image.url => image.source(),
+            source => source,
         }
     }
 
@@ -3996,7 +4041,7 @@ impl Paragraph {
                         text = format!("~~{}~~", &text_node.text[range.clone()]);
                     }
                     if style.code {
-                        text = format!("`{}`", &text_node.text[range.clone()]);
+                        text = code_span(&text_node.text[range.clone()]);
                     }
                     if style.highlight.is_some() {
                         text = format!("=={}==", &text_node.text[range.clone()]);
@@ -4106,11 +4151,8 @@ impl BlockNode {
                 )
             }
             BlockNode::CodeBlock(code_block) => {
-                format!(
-                    "```{}\n{}\n```",
-                    code_block.lang.clone().unwrap_or_default(),
-                    code_block.code()
-                )
+                let lang = code_block.lang.clone().unwrap_or_default();
+                fenced_code(&lang, &code_block.code())
             }
             BlockNode::Table(table) => table.to_markdown(),
             BlockNode::Break { html, .. } => {
@@ -4290,6 +4332,20 @@ impl BlockNode {
                     .when(*spread, |this| this.child(div()))
                     .children({
                         let mut items: Vec<Div> = Vec::with_capacity(children.len());
+
+                        // An item without content still shows its marker.
+                        if children.is_empty() {
+                            items.push(Self::render_list_item_row(
+                                div().into_any_element(),
+                                ix,
+                                options,
+                                *checked,
+                                task_toggle.clone(),
+                                &node_cx.render.style,
+                                window.line_height(),
+                                indent,
+                            ));
+                        }
 
                         for (child_ix, child) in children.iter().enumerate() {
                             match child {
@@ -7042,6 +7098,21 @@ mod tests {
     }
 
     #[test]
+    fn blockquote_selected_source_keeps_paragraphs_apart() {
+        let quote = BlockNode::Blockquote {
+            span: None,
+            children: vec![
+                BlockNode::Paragraph(selected_paragraph("first paragraph")),
+                BlockNode::Paragraph(selected_paragraph("second paragraph")),
+            ],
+        };
+        assert_eq!(
+            quote.selected_text(SelectionFormat::Source),
+            "> first paragraph\n>\n> second paragraph\n"
+        );
+    }
+
+    #[test]
     fn table_selected_source_pipes_cells_with_alignment_row() {
         let cell = |text: &str| TableCell {
             children: selected_paragraph(text),
@@ -7698,6 +7769,34 @@ mod tests {
             block.selected_text(SelectionFormat::Source),
             format!("```\n{}\n```\n", code_trimmed)
         );
+    }
+
+    /// A fence or a code span must be longer than any run of backticks in the
+    /// code, or the code ends early where the copied Markdown is rendered.
+    #[test]
+    fn code_with_backticks_is_copied_as_the_same_code() {
+        let code = "Run it:\n\n```sh\nls\n```";
+        let block = selected_code_block(code, Some("md"));
+        let expected = format!("````md\n{code}\n````");
+        assert_eq!(
+            block.selected_text(SelectionFormat::Source),
+            format!("{expected}\n")
+        );
+        assert_eq!(block.to_markdown(), expected);
+
+        let copied = |text: &str| {
+            let marks = [(0..text.len(), TextMark::default().code())];
+            reconstruct_markdown(text, &marks, 0..text.len())
+        };
+        assert_eq!(copied("a`b"), "``a`b``");
+        assert_eq!(copied("a``b`c"), "```a``b`c```");
+        assert_eq!(copied("`ls`"), "`` `ls` ``");
+
+        for source in [&expected, &copied("a`b"), &copied("`ls`")] {
+            let document =
+                crate::text::format::markdown::parse(source, &mut NodeContext::default()).unwrap();
+            assert_eq!(&document.to_markdown(), source);
+        }
     }
 
     #[test]

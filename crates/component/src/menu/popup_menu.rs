@@ -1,10 +1,11 @@
 use crate::ThemeStyled as _;
 use crate::actions::{Cancel, Confirm, SelectDown, SelectFirst, SelectLast, SelectUp};
 use crate::actions::{SelectLeft, SelectRight};
-use crate::beyond_window::ExtendBeyondWindow as _;
+use crate::beyond_window::{ExtendBeyondWindow as _, extends_beyond_window};
 use crate::menu::menu_item::MenuItemElement;
 use crate::scroll::ScrollableElement;
 use crate::styled::concentric_radius;
+use crate::window_border::popup_must_avoid_shadow;
 use crate::{ActiveTheme, ElementExt, Icon, IconName, Sizable as _, h_flex, v_flex};
 use crate::{Side, Size, kbd::Kbd};
 use gpui::{
@@ -15,7 +16,9 @@ use gpui::{
     prelude::FluentBuilder, px, rems,
 };
 use gpui::{ClickEvent, KeyDownEvent, MouseDownEvent, OwnedMenuItem, Point, Subscription, Task};
-use gpui_base::{LayoutDirection, LogicalStyledExt as _, TestSupportExt as _};
+use gpui_base::{
+    Align, LayoutDirection, LogicalStyledExt as _, Placement, Positioner, TestSupportExt as _,
+};
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -1138,7 +1141,8 @@ impl PopupMenu {
     /// Highlight the first enabled item whose label starts with
     /// the letters typed since the last pause.
     /// Typing the same letter again moves to the next item that starts with it.
-    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    /// A space before any letters activates the highlighted item.
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = &event.keystroke.modifiers;
         if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
             return;
@@ -1147,6 +1151,16 @@ impl PopupMenu {
         let Some(text) = event.keystroke.key_char.as_deref() else {
             return;
         };
+
+        // A space after letters is part of the label, i.e. "New York".
+        if text == " " && self.typed_prefix.is_empty() {
+            if self.selected_index.is_some() {
+                cx.stop_propagation();
+                self.activate(&ClickEvent::default(), window, cx);
+            }
+
+            return;
+        }
 
         if text.chars().any(char::is_control)
             || (self.typed_prefix.is_empty() && text.trim().is_empty())
@@ -1783,22 +1797,34 @@ impl PopupMenu {
                     this.child(
                         canvas(
                             move |item, window, cx| {
-                                let mut submenu = deferred(
+                                let target = submenu_target(item, window.rem_size());
+                                let menu = div().id("submenu").test_support().occlude().child(menu);
+                                let avoid_shadow =
+                                    popup_must_avoid_shadow(extends_beyond_window(cx), window);
+                                let submenu = if avoid_shadow {
+                                    let placement = if LayoutDirection::global(cx).is_rtl() {
+                                        Placement::Left
+                                    } else {
+                                        Placement::Right
+                                    };
+                                    Positioner::side(target)
+                                        .placement(placement)
+                                        .align(Align::Start)
+                                        .margin(EDGE_PADDING)
+                                        .child(menu)
+                                        .into_any_element()
+                                } else {
                                     anchored()
-                                        .attach(submenu_target(item, window.rem_size()), corner)
+                                        .attach(target, corner)
                                         .anchor(anchor)
                                         .snap_to_window_with_margin(Edges::all(EDGE_PADDING))
-                                        .child(
-                                            div()
-                                                .id("submenu")
-                                                .test_support()
-                                                .occlude()
-                                                .child(menu),
-                                        ),
-                                )
-                                .with_priority(priority)
-                                .extend_beyond_window(cx)
-                                .into_any_element();
+                                        .child(menu)
+                                        .into_any_element()
+                                };
+                                let mut submenu = deferred(submenu)
+                                    .with_priority(priority)
+                                    .extend_beyond_window(cx)
+                                    .into_any_element();
                                 submenu.prepaint_as_root(
                                     item.origin,
                                     AvailableSpace::min_size(),
@@ -2803,5 +2829,43 @@ mod tests {
             prefer_character_input: false,
         });
         assert_eq!(selected_label(&menu, cx).as_deref(), Some("Apple"));
+    }
+
+    #[gpui::test]
+    fn space_activates_the_highlighted_item_unless_letters_come_before_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+
+        cx.update(crate::init);
+        let activated = Rc::new(RefCell::new(Vec::new()));
+        let (menu, cx) = cx.add_window_view({
+            let activated = activated.clone();
+            move |_, cx| {
+                let item = |label: &'static str| {
+                    let activated = activated.clone();
+                    PopupMenuItem::new(label)
+                        .on_click(move |_, _, _| activated.borrow_mut().push(label))
+                };
+                PopupMenu::new(cx)
+                    .item(item("Newark"))
+                    .item(item("New York"))
+            }
+        });
+        let focus = menu.read_with(cx, |menu, _| menu.focus_handle.clone());
+        cx.update(|window, cx| focus.focus(window, cx));
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // With nothing highlighted a space does nothing.
+        cx.simulate_keystrokes("space");
+        assert!(activated.borrow().is_empty());
+
+        cx.simulate_keystrokes("n e w space y");
+        assert_eq!(selected_label(&menu, cx).as_deref(), Some("New York"));
+        assert!(activated.borrow().is_empty());
+
+        cx.executor().advance_clock(TYPE_SELECT_TIMEOUT);
+        cx.simulate_keystrokes("space");
+        assert_eq!(*activated.borrow(), ["New York"]);
     }
 }

@@ -116,10 +116,11 @@ impl TextView {
     /// Overrides how document image URIs are loaded.
     ///
     /// Used for both rendering and intrinsic-size measurement. The returned source
-    /// is authoritative for that URI: pending or failed loads never fall back to
-    /// the document URL. A `data:` URL whose body is an image is decoded inline
-    /// and does not reach this resolver. Without this override, other images use
-    /// Base's default URI handling.
+    /// is authoritative: pending or failed loads never fall back to the document URL.
+    /// Return the URL unchanged, `uri.clone().into()`, to keep Base's default URI and
+    /// data URL handling for that image. A `data:` URL whose body is an image is
+    /// decoded inline and does not reach this resolver. Without this override, images
+    /// use Base's default URI and data URL handling.
     pub fn image_source<F>(mut self, resolver: F) -> Self
     where
         F: Fn(&gpui::SharedUri) -> gpui::ImageSource + Send + Sync + 'static,
