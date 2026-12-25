@@ -650,14 +650,24 @@ impl Input {
         search_panel: Option<AnyElement>,
         _: &Window,
     ) -> impl IntoElement {
-        v_flex().size_full().children(search_panel).child(
-            div().relative().flex_1().child(match input_state {
-                TextInputState::Editor { state, .. } => BaseEditor::new(&state)
-                    .with_line_number_renderer(gutter_style)
-                    .into_any_element(),
-                state => state.into_any_element(),
-            }),
-        )
+        // Stretched, not `h_full`: a field limited by `max_h` has no definite
+        // height, and the text would keep its full height and be cut.
+        v_flex()
+            .w_full()
+            .self_stretch()
+            .children(search_panel)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(match input_state {
+                        TextInputState::Editor { state, .. } => BaseEditor::new(&state)
+                            .with_line_number_renderer(gutter_style)
+                            .into_any_element(),
+                        state => state.into_any_element(),
+                    }),
+            )
     }
 }
 
@@ -1042,11 +1052,14 @@ impl RenderOnce for Input {
             })
             .when_some(list_popup, |this, popup| popup.attach(this, cx))
             .when_some(paste_handler, |this, handler| {
+                let state = state.clone();
                 this.capture_action(move |_: &gpui_base::input::Paste, window, cx| {
-                    if let Some(clipboard) = cx.read_from_clipboard() {
-                        if handler(&clipboard, window, cx) {
-                            cx.stop_propagation();
-                        }
+                    // The fields in its popovers and search panel paste for themselves.
+                    if state.presentation(cx).focus_handle().is_focused(window)
+                        && let Some(clipboard) = cx.read_from_clipboard()
+                        && handler(&clipboard, window, cx)
+                    {
+                        cx.stop_propagation();
                     }
                 })
             })
