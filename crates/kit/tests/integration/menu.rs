@@ -10,7 +10,7 @@ use gpui_kit::test::{ClickOptions, TestAppContextExt, TestSupportExt, TestWindow
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
     InputEvent, KeyDownEvent, KeyUpEvent, Keystroke, LongPressEvent, Menu, MenuItem, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, TestAppContext,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, ScrollDelta, TestAppContext,
     TouchPhase, Window, WindowHandle, actions, base::Root, div, point, prelude::*, px, size,
 };
 use std::{cell::Cell, rc::Rc, time::Duration};
@@ -693,6 +693,28 @@ fn a_scrollable_context_menu_opens_on_its_first_item(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+#[gpui_kit::test]
+fn a_menu_bar_title_is_a_menu_item_that_says_whether_it_is_open(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| {
+        GlobalState::global_mut(cx).set_app_menus(vec![Menu::new("File").owned()]);
+    });
+    let (handle, _) = common::open_window(cx, Some(size(px(640.), px(480.))), |_, cx| {
+        cx.new(|cx| CheckedMenuBar {
+            menu_bar: AppMenuBar::new(cx),
+        })
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("menu").role(), Some(Role::MenuItem));
+        assert_eq!(window.find("menu").expanded(), Some(false));
+        window.click("menu", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("menu").expanded(), Some(true));
+    })
+    .unwrap();
+}
+
 /// A context menu whose first command opens a submenu of 48 commands that
 /// shows about five at a time, with `checked` as a toggle that is on.
 struct CheckedSubmenuCommands {
@@ -748,6 +770,50 @@ async fn a_scrollable_context_submenu_opens_on_its_first_item(cx: &mut TestAppCo
         let submenu = window.within("submenu");
         assert!(submenu.find(0usize).visible(), "{:?}", submenu.find(0usize));
         assert!(!submenu.find(46usize).visible());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn an_open_menu_bar_menu_survives_a_reload(cx: &mut TestAppContext) {
+    let set_menu = |item: &'static str, cx: &mut App| {
+        let menu = Menu::new("File").items([MenuItem::action(item, Save)]);
+        GlobalState::global_mut(cx).set_app_menus(vec![menu.owned()]);
+    };
+    cx.update(gpui_kit::init);
+    cx.update(|cx| set_menu("Save", cx));
+    let (handle, view) = common::open_window(cx, Some(size(px(640.), px(480.))), |_, cx| {
+        cx.new(|cx| CheckedMenuBar {
+            menu_bar: AppMenuBar::new(cx),
+        })
+    });
+    let menu_bar = view.read_with(cx, |view, _| view.menu_bar.clone());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("menu", cx);
+        window.render_frame(cx);
+
+        set_menu("Save all", cx);
+        menu_bar.update(cx, |menu_bar, cx| menu_bar.reload(cx));
+        window.render_frame(cx);
+        assert!(
+            window
+                .within("popup-menu")
+                .try_find_by_label("Save")
+                .is_some()
+        );
+
+        window.click("menu", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_none());
+        window.click("menu", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .within("popup-menu")
+                .try_find_by_label("Save all")
+                .is_some()
+        );
     })
     .unwrap();
 }
@@ -1672,4 +1738,43 @@ async fn submenus_with_different_widths_choose_the_side_that_fits(cx: &mut TestA
         submenu.center().x > item.right(),
         "narrow submenu {submenu:?} should open right of {item:?}"
     );
+}
+
+#[gpui_kit::test]
+fn a_menu_bar_menu_opens_afresh_after_moving_away(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    cx.update(|cx| {
+        let menus = ["File", "Edit"].map(|name| {
+            Menu::new(name)
+                .items([MenuItem::action("Save", Save)])
+                .owned()
+        });
+        GlobalState::global_mut(cx).set_app_menus(menus.into());
+    });
+    let (handle, _) = common::open_window(cx, Some(size(px(640.), px(480.))), |_, cx| {
+        cx.new(|cx| CheckedMenuBar {
+            menu_bar: AppMenuBar::new(cx),
+        })
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.within(0usize).click("menu", cx);
+        window.render_frame(cx);
+        window.press("down", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.within("popup-menu").find_by_label("Save").selected(),
+            Some(true)
+        );
+
+        window.press("right", cx);
+        window.render_frame(cx);
+        window.press("left", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.within("popup-menu").find_by_label("Save").selected(),
+            Some(false)
+        );
+    })
+    .unwrap();
 }
