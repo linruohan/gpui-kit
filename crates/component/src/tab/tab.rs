@@ -1,6 +1,7 @@
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use crate::animation::{Lerp, ease_in_out_cubic};
+use crate::styled::{DISABLED_OPACITY, disabled_on_fill};
 use crate::{ActiveTheme, Icon, IconName, Selectable, Sizable, Size, StyledExt, h_flex};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -10,6 +11,9 @@ use gpui::{
     canvas, div, fill, point, px, relative, rems,
 };
 use gpui_base::LogicalStyledExt as _;
+
+/// The widest the preview of a dragged tab gets; a longer title is truncated.
+pub(crate) const DRAG_PREVIEW_MAX_WIDTH: Rems = Rems(16.);
 
 /// Room between two [`TabVariant::Folder`] tabs, holding their separator.
 pub(super) const FOLDER_TAB_GAP: Rems = Rems(0.25);
@@ -337,75 +341,22 @@ impl TabVariant {
     }
 
     fn disabled(&self, selected: bool, cx: &App) -> TabStyle {
-        match self {
-            TabVariant::Tab => TabStyle {
-                fg: cx.theme().muted_foreground,
-                bg: cx.theme().transparent.into(),
-                border_color: if selected {
-                    cx.theme().border
-                } else {
-                    cx.theme().transparent
-                },
-                borders: Edges {
-                    left: px(1.),
-                    right: px(1.),
-                    ..Default::default()
-                },
-                ..Default::default()
+        let style = if selected {
+            self.selected(cx)
+        } else {
+            self.normal(cx)
+        };
+        TabStyle {
+            fg: if selected && *self == TabVariant::Pill {
+                disabled_on_fill(style.fg, cx)
+            } else {
+                style.fg.opacity(DISABLED_OPACITY)
             },
-            TabVariant::Outline => TabStyle {
-                fg: cx.theme().muted_foreground,
-                bg: cx.theme().transparent.into(),
-                borders: Edges::all(px(1.)),
-                border_color: if selected {
-                    cx.theme().primary
-                } else {
-                    cx.theme().border
-                },
-                ..Default::default()
-            },
-            TabVariant::Pill => TabStyle {
-                fg: if selected {
-                    cx.theme().primary_foreground.opacity(0.5)
-                } else {
-                    cx.theme().muted_foreground
-                },
-                bg: if selected {
-                    cx.theme().primary.opacity(0.5).into()
-                } else {
-                    cx.theme().transparent.into()
-                },
-                ..Default::default()
-            },
-            TabVariant::Segmented => TabStyle {
-                fg: cx.theme().muted_foreground,
-                bg: cx.theme().tokens.tab_bar.into(),
-                inner_bg: if selected {
-                    cx.theme().tokens.background.into()
-                } else {
-                    cx.theme().transparent.into()
-                },
-                ..Default::default()
-            },
-            TabVariant::Underline => TabStyle {
-                fg: cx.theme().muted_foreground,
-                bg: cx.theme().transparent.into(),
-                border_color: if selected {
-                    cx.theme().border
-                } else {
-                    cx.theme().transparent
-                },
-                borders: Edges {
-                    bottom: px(2.),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            TabVariant::Folder => TabStyle {
-                fg: cx.theme().muted_foreground,
-                bg: cx.theme().transparent.into(),
-                ..Default::default()
-            },
+            bg: style.bg.opacity(DISABLED_OPACITY),
+            inner_bg: style.inner_bg.opacity(DISABLED_OPACITY),
+            border_color: style.border_color.opacity(DISABLED_OPACITY),
+            shadow: false,
+            ..style
         }
     }
 
@@ -534,6 +485,18 @@ impl Default for TabStyle {
     }
 }
 
+/// The text size of a tab, which the preview of a dragged one shares.
+pub(super) fn tab_text_size<T: Styled>(this: T, size: Size) -> T {
+    match size {
+        Size::XSmall => this.text_xs(),
+        Size::Large => this.text_base(),
+        _ => this.text_sm(),
+    }
+}
+
+/// Builds what stands for a tab in the overflow menu, each time the menu renders.
+pub(super) type TabMenuTitle = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+
 /// A Tab element for the [`super::TabBar`].
 ///
 /// Its variant decides the corner radius; a radius set with `.rounded(..)`
@@ -545,12 +508,14 @@ pub struct Tab {
     pub(super) label: Option<SharedString>,
     aria_label: Option<SharedString>,
     pub(super) icon: Option<Icon>,
+    /// The tab's row in the overflow menu when it has no label.
+    pub(super) menu_title: Option<TabMenuTitle>,
     prefix: Option<AnyElement>,
     pub(super) tab_bar_prefix: Option<bool>,
     suffix: Option<AnyElement>,
     children: Vec<AnyElement>,
     variant: TabVariant,
-    size: Size,
+    pub(super) size: Size,
     pub(super) disabled: bool,
     pub(super) selected: bool,
     pub(super) indicator_active: bool,
@@ -611,6 +576,7 @@ impl Default for Tab {
             label: None,
             aria_label: None,
             icon: None,
+            menu_title: None,
             tab_bar_prefix: None,
             children: Vec::new(),
             disabled: false,
@@ -641,6 +607,16 @@ impl Tab {
     /// Set label for the tab.
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = Some(label.into());
+        self
+    }
+
+    /// Set the title the overflow menu shows for a tab whose own title is a
+    /// child element, not a label.
+    pub(crate) fn menu_title(
+        mut self,
+        title: impl Fn(&mut Window, &mut App) -> AnyElement + 'static,
+    ) -> Self {
+        self.menu_title = Some(Rc::new(title));
         self
     }
 
@@ -771,6 +747,11 @@ impl Tab {
         } else {
             cx.theme().tokens.secondary.into()
         };
+        let bg = if self.disabled {
+            bg.opacity(DISABLED_OPACITY)
+        } else {
+            bg
+        };
         Some(move |mut tab: Bounds<Pixels>, window: &mut Window| {
             if selected {
                 paint_folder_tab_shape(tab, metrics.radius, bg, window);
@@ -863,6 +844,19 @@ impl RenderOnce for Tab {
                 }
             }
         }
+        // When a sliding indicator is active and ready, it alone represents the
+        // selected state, dimmed if the tab is disabled. Suppress the selected
+        // tab's own fill (Pill) or underline so the two don't overlap during the
+        // switch animation (Segmented does this for its `inner_bg` below).
+        if self.selected && self.indicator_active && self.indicator_ready {
+            for style in [&mut selected_style, &mut disabled_style] {
+                match self.variant {
+                    TabVariant::Pill => style.bg = cx.theme().transparent.into(),
+                    TabVariant::Underline => style.border_color = cx.theme().transparent,
+                    _ => {}
+                }
+            }
+        }
         let tab_style = if self.disabled {
             &disabled_style
         } else if self.selected {
@@ -909,28 +903,6 @@ impl RenderOnce for Tab {
             (tab_style.inner_bg, hover_style.inner_bg)
         };
         let inner_shadow = tab_style.shadow && !segmented_indicator_active;
-
-        // When a sliding indicator is active and ready, it alone represents the
-        // selected state. Suppress the selected tab's own active background/border
-        // so the two don't overlap during the switch animation (Segmented already
-        // does this for its `inner_bg` above). Skip disabled tabs so a
-        // disabled-selected tab keeps its dimmed styling instead of the
-        // full-strength indicator color.
-        let suppress_active_visual =
-            self.selected && !self.disabled && self.indicator_active && self.indicator_ready;
-        // Pill paints its active state via the outer `bg`.
-        let selected_outer_bg = if suppress_active_visual && self.variant == TabVariant::Pill {
-            cx.theme().transparent.into()
-        } else {
-            selected_style.bg
-        };
-        // Underline paints its active state via the bottom `border_color`.
-        let selected_outer_border_color =
-            if suppress_active_visual && self.variant == TabVariant::Underline {
-                cx.theme().transparent
-            } else {
-                selected_style.border_color
-            };
 
         // For Pill, the newly selected tab's text color (`primary_foreground`)
         // would otherwise snap to white instantly while the indicator is still
@@ -1023,12 +995,12 @@ impl RenderOnce for Tab {
                     .selected(|style| {
                         style
                             .text_color(selected_style.fg)
-                            .bg(selected_outer_bg)
+                            .bg(selected_style.bg)
                             .border_l(selected_style.borders.left)
                             .border_r(selected_style.borders.right)
                             .border_t(selected_style.borders.top)
                             .border_b(selected_style.borders.bottom)
-                            .border_color(selected_outer_border_color)
+                            .border_color(selected_style.border_color)
                     })
                     .disabled(|style| {
                         style
@@ -1068,11 +1040,7 @@ impl RenderOnce for Tab {
             .h(height)
             // A folder tab's curves reach past its bounds.
             .when(!folder, |this| this.overflow_hidden())
-            .map(|this| match self.size {
-                Size::XSmall => this.text_xs(),
-                Size::Large => this.text_base(),
-                _ => this.text_sm(),
-            })
+            .map(|this| tab_text_size(this, self.size))
             .rounded(radius)
             // The focus ring follows the top of the folder shape.
             .when(folder, |this| this.rounded_t(metrics.radius))
