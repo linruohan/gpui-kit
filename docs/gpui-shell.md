@@ -76,7 +76,7 @@ let runtime = gpui_shell::ShellRuntime::new(cx)?;
 ```
 
 The shell uses the matching crates.io releases of `quickjs-jit`,
-`quickjs-jit-runtime` and `quickjs-jit-stdlib` (0.14.1). The standard modules
+`quickjs-jit-runtime` and `quickjs-jit-stdlib` (0.15.5). The standard modules
 are vendored into `quickjs-jit-stdlib` and share the same VM and binding types,
 without Git-only LLRT dependencies or a local compatibility facade. LLRT supplies
 Standard Runtime implementations and data types;
@@ -665,7 +665,9 @@ OS process   strong security and crash-isolation boundary
 ```
 
 The default deployment is one runtime per independent application, with
-multiple trusted views or plugins sharing it under separate policies. A host
+multiple mutually trusting views or plugins sharing it under separate policies.
+They share its globals too, so a policy decides which grant each host call uses
+and does not protect one plugin from another that sets out to misuse it. A host
 uses separate runtimes when applications need independent globals, memory
 ceilings, module caches, reload teardown or shutdown. Separate runtimes are
 stronger VM-state isolation, but they are not a security sandbox: all VMs and
@@ -2329,9 +2331,10 @@ render that drops one stops its delivery. The channel's senders live in the
 native webview, so the task ends when the state is released.
 
 **Only `http` and `https` load.** The rule applies to `load_url`, the initial
-URL, and the page's own navigation, through wry's navigation handler; `about:`
-is let through because the engines use `about:blank` while setting up. Without
-it a page or a script could open `file:` URLs and read the disk past every
+URL, and the page's own navigation, through wry's navigation handler. That
+handler lets `about:` through because the engines use `about:blank` while
+setting up; a script can neither load an `about:` page nor evaluate script in
+one, since code there could request any address. Without the rule a page or a script could open `file:` URLs and read the disk past every
 `fs` grant.
 
 **A page needs the network grant a `fetch` of it would.** The script runs code
@@ -2348,6 +2351,19 @@ script nor run its code. A navigation that is not granted is cancelled rather
 than handed to the system browser, because a page can navigate without a
 gesture. On macOS the handler also sees frame navigations, so an iframe from an
 ungranted host does not load either.
+
+**Granting a page trusts the requests it sends.** The page's own images,
+scripts, `fetch` calls and other subresources go wherever the browser lets them,
+because wry offers no hook to refuse one.
+
+**On Linux a frame's message is dropped by a mark, not by its address.** wry adds
+`window.ipc` to the main frame only, but WebKitGTK gives every frame the message
+handler behind it and reports the top document for all of them. A script that
+runs in the main frame only wraps that handler and puts a per-WebView secret in
+front of each message; once it has reported itself, a message without the secret
+is dropped. If the engine refuses the wrapping, messages are delivered as before
+and a frame's cannot be told apart. A frame of the page's own origin can reach
+the page's objects and is treated as the page.
 
 **Platform limits come from `gpui-webview`.** GPUI overlays render above the
 page only with GPUI Fast, so the feature selects GPUI Fast for the whole runtime. On Linux the page needs an X11
@@ -3250,7 +3266,9 @@ built once at load from its manifest and the manager's host modules. The policy
 rides on the **call frame** (`scope::Frame`), so every call to `fs` or
 `localStorage` answers with the grant of whichever plugin owns the code that is
 running. Two plugins loaded at once hold two different grants at the same time,
-and neither can see the other's files.
+and a call from one is not answered with the other's files. This keeps plugins
+that trust each other to their own grants; it is not a boundary between ones that
+do not, because they share one runtime's globals (see "The practical boundary").
 
 `PluginManager::with_host_module` adds a host module to the manager; calling it
 once per module is the whole builder. Every plugin that manager loads can import
