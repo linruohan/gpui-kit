@@ -3,9 +3,7 @@ use gpui::{
     Window, point, px,
 };
 
-use super::{
-    label::PlotLabel, label::TEXT_GAP, label::TEXT_SIZE, label::Text, origin_point,
-};
+use super::{label::PlotLabel, label::TEXT_GAP, label::TEXT_SIZE, label::Text, origin_point};
 
 /// The x-axis gutter for labels at the default [`TEXT_SIZE`].
 #[deprecated(

@@ -963,6 +963,7 @@ impl RenderOnce for Calendar {
                                 .muted(date.month() as u32 != m || disabled)
                                 .disabled(disabled)
                                 .today(date == today)
+                                .with_date(Some(date))
                         };
                         let mut item =
                             CalendarItem::new(format!("calendar-{date}-{offset}-{week_index}"), st)
