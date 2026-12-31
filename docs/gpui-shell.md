@@ -667,12 +667,14 @@ OS process   strong security and crash-isolation boundary
 The default deployment is one runtime per independent application, with
 multiple mutually trusting views or plugins sharing it under separate policies.
 They share its globals too, so a policy decides which grant each host call uses
-and does not protect one plugin from another that sets out to misuse it. A host
-uses separate runtimes when applications need independent globals, memory
-ceilings, module caches, reload teardown or shutdown. Separate runtimes are
-stronger VM-state isolation, but they are not a security sandbox: all VMs and
-Rust bridges still live in one native process. Truly untrusted code needs a
-process boundary.
+and does not protect one plugin from another that sets out to misuse it. State
+handles of `gpui-base` answer only their own plugin; those of `gpui-component`,
+such as `CommandState`, cannot be guessed, but one passed on through a global
+works in the plugin that receives it. A host uses separate runtimes when
+applications need independent globals, memory ceilings, module caches, reload
+teardown or shutdown. Separate runtimes are stronger VM-state isolation, but they
+are not a security sandbox: all VMs and Rust bridges still live in one native
+process. Truly untrusted code needs a process boundary.
 
 #### The two sides
 
@@ -740,7 +742,8 @@ The render path no longer drains inline. A snapshot build checks whether QuickJS
 has jobs queued and, if it does, hands the drain to the foreground executor;
 otherwise it does nothing at all, which is the usual case. That keeps
 continuations — application code of unbounded length — off the path a render
-took. Every other entry point still drains inline, because an event handler
+took, with one exception: when another application enters script before that
+drain runs, the jobs run first, as the application that left them (§12.2). Every other entry point still drains inline, because an event handler
 resuming its own `await` promptly is what an author expects.
 
 ---
@@ -1669,6 +1672,26 @@ entry point's scope guard, because a resumed continuation is script code that
 will ask for a `cx` of its own — which is why a render pass opens a fresh
 `ScopePhase::Task` scope around its drain rather than draining under `Render`.
 
+**A job runs as the application that queued it.** The queue is one per runtime and
+QuickJS does not say whose job is whose, while several calls return without
+draining: a render, a row renderer, `init`. So the runtime remembers which call
+left the queue non-empty, and every entry into script by _another_ application —
+a render, an event, a timer or other resumption, a load, a new view, a dock
+panel's `deserialize()` — first runs those jobs under the policy, application,
+view and window they came from. A drain that render deferred does the same when it
+finds that the queue has changed hands. This can put one application's
+continuations on the path of another's render. It happens only when jobs of
+another application are waiting; with one application, or an empty queue, an entry
+costs a check. If the window has closed the jobs keep their policy but have no
+host call; if the application was unloaded they run under a policy that permits
+nothing. The guarantee ends where a drain does: jobs beyond the bound below run in
+whichever call drains next.
+
+Jobs that run while a window draws ask for one more frame when they were given the
+host to change, as GPUI drops a notify made while it draws. Jobs that only read, or
+that never touch the host, ask for none. Rows that `await` leave a job each time
+they are drawn, and one more frame for each would keep the window drawing forever.
+
 A job that throws is reported and the drain continues; one broken continuation
 must not stop the others. The drain is bounded at 100,000 jobs so that
 `for(;;) Promise.resolve().then(f)` cannot wedge the frame loop, and hitting the
@@ -2476,7 +2499,9 @@ reads it afterwards.
 ### 15.5 Re-entering the VM for `serialize()`
 
 `Panel::dump` is a read with only an `&App`, so `PanelScript::serialize` opens no
-call scope and a script `serialize()` must be a plain value-returning method.
+host call and a script `serialize()` must be a plain value-returning method. What
+it does open is a scope with the panel's own policy and application, so storage
+and grants are the panel's own even when another application's dock is dumped.
 But `dock.dump()` is itself a call _from_ script, so reaching the panel's
 `serialize()` means entering the VM while its runtime lock is already held —
 which `Context::with` answers with a re-entrant borrow panic.
@@ -3147,6 +3172,13 @@ credentialed request onto an unlisted path or host. An HTTP-only grant does not
 also grant TCP or WebSocket access to its host. A `WebView` page is a `GET` of
 its URL and needs the same grant (§14.8).
 
+**A host is granted by name, not by address.** The name is compared as written
+and then resolved by the system, so granting a name trusts whoever runs its DNS:
+the name may resolve to loopback or to an address on the local network, and the
+runtime connects to it. Private addresses are not refused, because a service on
+the user's own network is a legitimate thing to grant. A user approving a
+manifest should read each host as "whatever this name points to".
+
 **Capability is permission; contribution is behavior.** Commands, panels, key
 bindings, settings, and themes are registered from script, never declared a
 second time here. A permission has to be shown to a user and approved before any
@@ -3196,6 +3228,18 @@ comes from the manifest and nowhere else; the two directories it is anchored to
 come from the host and nowhere else. A relative path is anchored to the plugin
 directory; an absolute path is taken as written, and is exactly the case a host
 policy or an approval prompt exists to gate.
+
+A root that reads as inside the plugin directory (`./data`, `${pluginDir}/data`,
+`./a/../b`) must still be inside it once links are followed. The plugin's files
+come with the plugin, so `./data` may be a link to anywhere, and nothing in the
+manifest would show it. Such a root is refused at every `fs` call with an error
+naming `capabilities.fs.read` or `capabilities.fs.write`. It is checked on each
+call because a link can take the directory's place while the plugin runs. Every
+other root may be, or lead through, a link, because the manifest names the place
+itself: an absolute path, one under `${homeDir}` or `${dataDir}`, and one that
+leaves with `..` in plain sight, such as `../shared`. In that last kind `..` undoes
+the name written before it, so `./link/../../shared` opens `../shared` whatever
+`link` points at.
 
 `${homeDir}` is the user's home directory (`HOME`, or `USERPROFILE`), so an
 application that manages the user's own files — `${homeDir}/.claude/skills` —
