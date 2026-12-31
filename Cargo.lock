@@ -11261,8 +11261,8 @@ dependencies = [
 
 [[package]]
 name = "tyme4rs"
-version = "1.5.1"
-source = "git+https://github.com/linruohan/tyme4rs.git#c74f92e11d420b2f50260d7f4846044da81638be"
+version = "1.5.3"
+source = "git+https://github.com/linruohan/tyme4rs.git#e1ad87d4b9832e033088b4e4f48596f8f1f8b5e1"
 dependencies = [
  "lazy_static",
  "regex",
