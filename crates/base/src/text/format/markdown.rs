@@ -1527,6 +1527,7 @@ fn parse_paragraph(
                 url: "".into(),
                 title: link.label.clone().map(Into::into),
                 identifier: Some(link.identifier.clone().into()),
+                unresolved: false,
             });
 
             text = merge_children_with_mark(
